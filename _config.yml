@@ -1,5 +1,7 @@
 title: Not Bitter
-description: Things in machine learning I found interesting, written down at the time.
+author: Vegard Skogstad
+footer_heading: Not bitter lesson pilled
+ai_note: "On AI-usage: I write every akwardly phrased sentence myself, but images and Latex is made by models."
 url: https://vskogstad.github.io
 baseurl: ""
 timezone: Europe/Oslo
