@@ -1,0 +1,28 @@
+title: Vegard Skogstad
+description: Things in machine learning I found interesting, written down at the time.
+url: https://vskogstad.github.io
+baseurl: ""
+timezone: Europe/Oslo
+lang: en
+
+theme: minima
+plugins:
+  - jekyll-feed
+  - jekyll-seo-tag
+
+markdown: kramdown
+kramdown:
+  math_engine: mathjax
+
+header_pages:
+  - about.md
+
+permalink: /:year/:month/:day/:title/
+
+# Files in the repo that must not become pages on the site.
+exclude:
+  - README.md
+  - CLAUDE.md
+  - Gemfile
+  - Gemfile.lock
+  - vendor

@@ -1,0 +1,21 @@
+---
+---
+
+@import "minima";
+
+.post-figure {
+  margin: 1.5em 0;
+  img, iframe {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    margin: 0 auto;
+  }
+  iframe { border: 0; }
+  figcaption {
+    margin-top: 0.5em;
+    font-size: 0.9em;
+    color: #666;
+    text-align: center;
+  }
+}

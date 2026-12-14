@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Softmax temperature</title>
+<style>
+  body { margin: 0; font: 15px/1.4 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #222; background: #fff; }
+  .wrap { max-width: 680px; margin: 0 auto; padding: 12px; }
+  label { display: flex; align-items: center; gap: 12px; }
+  input[type=range] { flex: 1; }
+  output { font-variant-numeric: tabular-nums; min-width: 4.5em; }
+  svg { width: 100%; height: auto; display: block; margin-top: 10px; }
+  .bar { fill: #2a6f97; transition: height .15s, y .15s; }
+  .axis { stroke: #999; }
+  text { fill: #444; font-size: 13px; }
+  .val { fill: #222; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <label>Temperature <input id="t" type="range" min="-2" max="2" step="0.01" value="0"> <output id="tv"></output></label>
+  <svg id="chart" viewBox="0 0 600 300" role="img" aria-label="Bar chart of softmax probabilities"></svg>
+</div>
+<script>
+const logits = [2.0, 1.0, 0.5, 0.0, -1.0];
+const W = 600, H = 300, padTop = 20, bottom = 40, left = 20, right = 20;
+const svg = document.getElementById("chart");
+const ns = "http://www.w3.org/2000/svg";
+const slot = (W - left - right) / logits.length;
+const plotH = H - padTop - bottom;
+
+function el(name, attrs, text) {
+  const e = document.createElementNS(ns, name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  svg.appendChild(e);
+  return e;
+}
+
+el("line", { x1: left, x2: W - right, y1: H - bottom, y2: H - bottom, class: "axis" });
+const bars = logits.map((_, i) => {
+  const x = left + i * slot + slot * 0.2;
+  el("text", { x: x + slot * 0.3, y: H - bottom + 22, "text-anchor": "middle" }, `tok ${i}`);
+  return {
+    rect: el("rect", { x, width: slot * 0.6, y: H - bottom, height: 0, class: "bar", rx: 3 }),
+    label: el("text", { x: x + slot * 0.3, y: H - bottom - 6, "text-anchor": "middle", class: "val" }, ""),
+  };
+});
+
+function update() {
+  const T = Math.pow(10, +document.getElementById("t").value);
+  document.getElementById("tv").textContent = T < 1 ? T.toFixed(2) : T.toFixed(1);
+  const m = Math.max(...logits);
+  const e = logits.map(z => Math.exp((z - m) / T));
+  const s = e.reduce((a, b) => a + b, 0);
+  e.forEach((v, i) => {
+    const p = v / s, h = p * plotH;
+    bars[i].rect.setAttribute("y", H - bottom - h);
+    bars[i].rect.setAttribute("height", h);
+    bars[i].label.setAttribute("y", H - bottom - h - 6);
+    bars[i].label.textContent = p.toFixed(2);
+  });
+}
+document.getElementById("t").addEventListener("input", update);
+update();
+</script>
+</body>
+</html>

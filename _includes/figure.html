@@ -1,0 +1,18 @@
+{%- comment -%}
+Usage in a post:
+  {% include figure.html src="loss.svg" caption="What the reader should see." %}
+  {% include figure.html src="explorer.html" caption="..." height=480 %}
+src is a file in assets/<post-slug>/. A .html file is shown as an interactive iframe.
+{%- endcomment -%}
+{%- assign path = "/assets/" | append: page.slug | append: "/" | append: include.src | relative_url -%}
+{%- assign alt = include.alt | default: include.caption | strip_html | escape -%}
+<figure class="post-figure">
+{%- if include.src contains ".html" -%}
+<iframe src="{{ path }}" title="{{ alt }}" loading="lazy" style="height:{{ include.height | default: 420 }}px"></iframe>
+{%- else -%}
+<img src="{{ path }}" alt="{{ alt }}" loading="lazy">
+{%- endif -%}
+{%- if include.caption -%}
+<figcaption>{{ include.caption | markdownify | remove: "<p>" | remove: "</p>" | strip }}</figcaption>
+{%- endif -%}
+</figure>
