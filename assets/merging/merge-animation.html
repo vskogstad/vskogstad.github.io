@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Masked merge, step by step</title>
+<style>
+  :root {
+    --ink: #1b2430; --muted: #5b6573; --line: #d5dae0; --bg: #ffffff; --chip: #f3f5f7;
+    --accent: #1b2430;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 8px 6px 4px; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+  .tabs button { border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+    border-radius: 999px; padding: 4px 12px; font: inherit; cursor: pointer; }
+  .tabs button[aria-selected="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+  canvas { display: block; width: 100%; height: 340px; }
+  .eq { text-align: center; font-size: 17px; margin: 2px 0 2px; white-space: nowrap; overflow-x: auto; }
+  .eq .t { padding: 1px 3px; border-radius: 4px; transition: background .25s, color .25s; }
+  .eq .t.on { background: #e4e9ef; color: var(--ink); }
+  .eq i { font-family: "Times New Roman", Times, serif; font-size: 19px; }
+  .eq sub { font-size: 11px; font-style: normal; }
+  .caption { text-align: center; color: var(--muted); min-height: 2.8em; margin: 0 0 6px; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0; }
+  .play { width: 34px; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg);
+    cursor: pointer; font-size: 14px; color: var(--ink); }
+  input[type=range] { accent-color: var(--accent); }
+  #scrub { flex: 1; min-width: 120px; }
+  .lam { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+  .lam output { color: var(--ink); font-variant-numeric: tabular-nums; min-width: 2.6em; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--chip);
+    border-radius: 999px; padding: 3px 10px 3px 8px; font: inherit; font-size: 13px; color: var(--ink); cursor: pointer;
+    transition: box-shadow .2s, opacity .2s; }
+  .chip .dot { width: 10px; height: 10px; border-radius: 50%; }
+  .chip .n { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .chip[aria-pressed="false"] { opacity: .45; text-decoration: line-through; }
+  .chip.flash, .chip:hover { box-shadow: 0 0 0 2px var(--c); }
+  .reset { border: none; background: none; color: var(--accent); cursor: pointer; font: inherit; font-size: 13px; padding: 0; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  #tip { position: fixed; pointer-events: none; background: var(--ink); color: #fff; font-size: 12px;
+    padding: 4px 8px; border-radius: 6px; opacity: 0; transition: opacity .1s; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="tabs" role="tablist" id="tabs"></div>
+  <canvas id="cv" aria-label="Animated grid of model weights being merged"></canvas>
+  <div class="eq" id="eq">
+    <span class="t" data-k="out"><i>θ</i><sub id="outName">merge</sub></span> =
+    <span class="t" data-k="start"><i>θ</i><sub>start</sub></span> +
+    <span class="t" data-k="lam"><i>λ</i></span> ·
+    <span class="t" data-k="mask"><i>M</i></span> ⊙
+    <span class="t" data-k="delta">(<i>θ</i><sub>trained</sub> − <i>θ</i><sub>start</sub>)</span>
+  </div>
+  <p class="caption" id="caption" aria-live="polite"></p>
+  <div class="row">
+    <button class="play" id="play" aria-label="Play">▶</button>
+    <input type="range" id="scrub" min="0" max="10" step="0.01" value="0" aria-label="Animation time">
+    <label class="lam">λ <input type="range" id="lam" min="0" max="1" step="0.05"> <output id="lamOut"></output></label>
+  </div>
+  <div class="row">
+    <div class="chips" id="chips"></div>
+    <button class="reset" id="reset">Reset to recipe</button>
+  </div>
+  <div class="note" id="note"></div>
+</div>
+<div id="tip"></div>
+<script>
+(() => {
+'use strict';
+// ---------------------------------------------------------------------------------------------
+// Recipe (Borealis 2 E2B, ledger runs e2b-cos32-l045-5f-a1e3 and joint-v21-1x-*-rm):
+//   theta = start + lam * M ⊙ (trained - start)       (merge/graft.py with post = donor = start)
+// One square = 0.1% of the update's entries, so rho maps to whole squares.
+// ---------------------------------------------------------------------------------------------
+const SPEED = 0.55;                                     // playback rate: ~19 s per merge, time to read the captions
+const COLS = 40, ROWS = 25, N = COLS * ROWS;           // 1,000 squares
+const SKILLS = {
+  retention_en: { name: 'English retention', color: '#257de0' },
+  reason:       { name: 'Reasoning',         color: '#f2a600' },
+  long:         { name: 'Long context',      color: '#f47230' },
+  vision:       { name: 'Vision',            color: '#00b894' },
+  audio:        { name: 'Audio',             color: '#ee7fac' },
+};
+const POST = [['retention_en', 0.001], ['long', 0.001], ['vision', 0.001]];
+const STAGES = [
+  { id: 'cpt', tab: 'CPT merge', start: 'Gemma 4 E2B-it', trained: 'CPT model', out: 'CPT merge', lam: 0.45,
+    masks: [['retention_en', 0.01], ['reason', 0.003], ['long', 0.003], ['vision', 0.003], ['audio', 0.001]],
+    note: 'The CPT model is a cosine-weighted average of the last 32 checkpoints of continued pretraining.' },
+  { id: 'sft', tab: 'SFT merge', start: 'CPT merge', trained: 'SFT model', out: 'SFT merge', lam: 1, masks: POST,
+    note: 'SFT starts from the CPT merge; the merge puts the masked squares back to the CPT merge.' },
+  { id: 'cpo1', tab: 'CPO pass 1 merge', start: 'CPT merge', trained: 'CPO pass 1 model', out: 'CPO pass 1 merge', lam: 1,
+    masks: POST, note: 'The change is measured from the CPT merge, so it includes everything SFT changed as well.' },
+  { id: 'cpo2', tab: 'CPO pass 2 merge', start: 'CPT merge', trained: 'CPO pass 2 model', out: 'CPO pass 2 merge', lam: 1,
+    masks: POST, note: 'The change is measured from the CPT merge, so it includes SFT and both CPO passes. RL follows without a merge.' },
+];
+const NOTE_ALL = ' One square = 0.1% of the update’s entries. The real masks pick entries in each layer’s K-FAC eigenbasis, so a reset square stands for a direction in weight space rather than one weight.';
+
+// ---------- colour (OKLab interpolation) ----------
+const hex2rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
+const toLin = c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+const toSrgb = c => c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055;
+function rgb2lab([r, g, b]) {
+  r = toLin(r); g = toLin(g); b = toLin(b);
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+          1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+          0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s];
+}
+function lab2css([L, a, b]) {
+  const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+  const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+  const s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3;
+  const rgb = [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+              -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+              -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s];
+  return 'rgb(' + rgb.map(c => Math.round(255 * Math.min(1, Math.max(0, toSrgb(c))))).join(',') + ')';
+}
+const lerp = (a, b, k) => a + (b - a) * k;
+const mixLab = (p, q, k) => [lerp(p[0], q[0], k), lerp(p[1], q[1], k), lerp(p[2], q[2], k)];
+// Mixing in OKLCh along the shorter hue arc takes blue to yellow through green, so a partial merge
+// (lambda < 1) shows up as its own colour, and a reset square (back to blue) stands out at any lambda.
+function lab2lch([L, a, b]) { return [L, Math.hypot(a, b), Math.atan2(b, a)]; }
+function mixLch(p, q, k) {
+  const P = lab2lch(p), Q = lab2lch(q);
+  let dh = Q[2] - P[2]; if (dh > Math.PI) dh -= 2 * Math.PI; if (dh < -Math.PI) dh += 2 * Math.PI;
+  const L = lerp(P[0], Q[0], k), C = lerp(P[1], Q[1], k), h = P[2] + dh * k;
+  return [L, C * Math.cos(h), C * Math.sin(h)];
+}
+const START_RAMP = [rgb2lab(hex2rgb('#9cc4f2')), rgb2lab(hex2rgb('#1f56b8'))];
+const TRAINED_RAMP = [rgb2lab(hex2rgb('#ffeb8f')), rgb2lab(hex2rgb('#e8a900'))];
+const INK = '#1b2430';
+for (const k in SKILLS) SKILLS[k].lab = rgb2lab(hex2rgb(SKILLS[k].color));
+
+// ---------- deterministic weights ----------
+function rng(seed) { return () => { seed = (seed + 0x6D2B79F5) | 0; let t = seed;
+  t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const R = rng(7);
+const rowB = Array.from({ length: ROWS }, () => R() - 0.5), colB = Array.from({ length: COLS }, () => R() - 0.5);
+const vStart = new Float32Array(N), vTrained = new Float32Array(N);
+for (let i = 0; i < N; i++) {
+  const r = (i / COLS) | 0, c = i % COLS;
+  vStart[i] = Math.min(1, Math.max(0, 0.5 + 0.35 * rowB[r] + 0.35 * colB[c] + 0.45 * (R() - 0.5)));
+  vTrained[i] = Math.min(1, Math.max(0, vStart[i] + 0.55 * (R() - 0.5)));
+}
+const labStart = Array.from(vStart, v => mixLab(START_RAMP[0], START_RAMP[1], v));
+const labTrained = Array.from(vTrained, v => mixLab(TRAINED_RAMP[0], TRAINED_RAMP[1], v));
+
+// ---------- per-stage mask placement (disjoint, scattered, seeded) ----------
+function placeMasks(stage, seed) {
+  const r = rng(seed), order = Array.from({ length: N }, (_, i) => i);
+  for (let i = N - 1; i > 0; i--) { const j = (r() * (i + 1)) | 0; [order[i], order[j]] = [order[j], order[i]]; }
+  const owner = new Array(N).fill(null); let p = 0;
+  const lists = stage.masks.map(([k, rho]) => {
+    const n = Math.round(rho * N), cells = order.slice(p, p + n); p += n;
+    cells.forEach(i => owner[i] = k); return { key: k, rho, cells };
+  });
+  return { owner, lists };
+}
+STAGES.forEach((s, i) => Object.assign(s, placeMasks(s, 101 + i)));
+
+// ---------- state ----------
+const params = new URLSearchParams(location.search);
+let stage = STAGES.find(s => s.id === params.get('stage')) || STAGES[0];
+let lam = stage.lam, enabled = new Set(stage.masks.map(m => m[0]));
+let t = +(params.get('t') || 0), playing = !params.has('t'), last = null;
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// ---------- timeline ----------
+const clamp01 = x => Math.max(0, Math.min(1, x));
+const ease = x => (x = clamp01(x), x < 0.5 ? 4 * x * x * x : 1 - (-2 * x + 2) ** 3 / 2);
+const seg = (x, a, b) => ease((x - a) / (b - a));
+function times(s) {
+  const T = { appear: [0, 1.1], align: [1.9, 3.1], blend: [3.4, s.lam < 1 ? 5.0 : 4.2] };
+  const m0 = T.blend[1] + 0.4;
+  T.flash = s.masks.map((_, k) => m0 + 0.45 * k);
+  T.reset = [m0 + 0.45 * s.masks.length + 0.5, m0 + 0.45 * s.masks.length + 1.6];
+  T.out = [T.reset[1] + 0.1, T.reset[1] + 0.8];
+  T.end = T.out[1] + 0.2;
+  return T;
+}
+let TM = times(stage);
+
+// ---------- canvas ----------
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let W = 0, H = 0, dpr = 1;
+function resize() {
+  dpr = window.devicePixelRatio || 1; W = cv.clientWidth; H = cv.clientHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); draw();
+}
+function layouts() {
+  const pad = 14, top = 30, bottom = 34;
+  const gw = (W - 3 * pad) / 2;
+  const s1 = Math.min(gw / COLS, (H - top - bottom) / ROWS);
+  const y1 = top + (H - top - bottom - s1 * ROWS) / 2;
+  const s2 = Math.min((W - 2 * pad) / COLS, (H - top - bottom) / ROWS);
+  return {
+    pad, s1, s2,
+    left: { x: pad + (gw - s1 * COLS) / 2, y: y1, s: s1 },
+    right: { x: 2 * pad + gw + (gw - s1 * COLS) / 2, y: y1, s: s1 },
+    mid: { x: (W - s2 * COLS) / 2, y: top + (H - top - bottom - s2 * ROWS) / 2, s: s2 },
+  };
+}
+const lerpBox = (a, b, k) => ({ x: lerp(a.x, b.x, k), y: lerp(a.y, b.y, k), s: lerp(a.s, b.s, k) });
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h); }
+function label(text, x, y, alpha, opts = {}) {
+  if (alpha <= 0.01) return;
+  ctx.globalAlpha = alpha; ctx.fillStyle = opts.color || '#1b2430';
+  ctx.font = (opts.bold ? '600 ' : '') + (opts.size || 13) + 'px system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic'; ctx.fillText(text, x, y); ctx.globalAlpha = 1;
+}
+
+function cellAppear(i, tt) {
+  const r = (i / COLS) | 0, c = i % COLS;
+  const d = 0.6 * (r + c) / (ROWS + COLS - 2);
+  const x = clamp01((tt - d) / 0.45);
+  return x === 0 ? 0 : 1 + 2.2 * (x - 1) ** 3 + 1.2 * (x - 1) ** 2;   // ease-out-back
+}
+
+// colour of one square of the merged grid at time tt
+function mergedLab(i, tt, lamNow) {
+  const base = mixLch(labStart[i], labTrained[i], lamNow);
+  const k = stage.owner[i];
+  if (!k || !enabled.has(k)) return base;
+  const idx = stage.masks.findIndex(m => m[0] === k);
+  const f = seg(tt, TM.flash[idx], TM.flash[idx] + 0.3);
+  const back = seg(tt, TM.reset[0], TM.reset[1]);
+  const lit = mixLab(base, SKILLS[k].lab, f);
+  return mixLab(lit, labStart[i], back);
+}
+
+// pop of a masked square while its mask is found: 0 -> 1 -> 0
+function popOf(i, tt) {
+  const k = stage.owner[i]; if (!k || !enabled.has(k)) return 0;
+  const idx = stage.masks.findIndex(m => m[0] === k), u = (tt - TM.flash[idx]) / 0.7;
+  return u > 0 && u < 1 ? Math.sin(Math.PI * u) : 0;
+}
+let hl = null;                                         // mask highlighted by hovering its chip
+function drawGrid(box, colourOf, appearAt, masks) {
+  const g = box.s * 0.14, rad = box.s * 0.22;
+  const isHl = i => hl && stage.owner[i] === hl && enabled.has(hl);
+  const pops = [];
+  for (let i = 0; i < N; i++) {
+    const a = appearAt ? appearAt(i) : 1;
+    if (a <= 0) continue;
+    if (masks && popOf(i, t) > 0) { pops.push(i); continue; }   // drawn last, on top
+    const r = (i / COLS) | 0, c = i % COLS;
+    const sz = (box.s - g) * a, cx = box.x + (c + 0.5) * box.s, cy = box.y + (r + 0.5) * box.s;
+    ctx.globalAlpha = masks && hl && !isHl(i) ? 0.25 : 1;
+    ctx.fillStyle = colourOf(i); rr(cx - sz / 2, cy - sz / 2, sz, sz, rad * a); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (!masks) return;
+  for (let i = 0; i < N; i++) {                        // rings on masked squares: dark, so they read on any fill
+    const k = stage.owner[i]; if (!k || !enabled.has(k)) continue;
+    const al = masks(k); if (al <= 0) continue;
+    const r = (i / COLS) | 0, c = i % COLS, cx = box.x + (c + 0.5) * box.s, cy = box.y + (r + 0.5) * box.s;
+    const sz = box.s + 1;
+    if (isHl(i)) { ctx.strokeStyle = SKILLS[k].color; ctx.lineWidth = Math.max(3, box.s * 0.32);
+      rr(cx - sz / 2 - 2, cy - sz / 2 - 2, sz + 4, sz + 4, rad * 1.6); ctx.stroke(); }
+    ctx.globalAlpha = al * (hl && !isHl(i) ? 0.25 : 1); ctx.strokeStyle = INK; ctx.lineWidth = Math.max(1.5, box.s * 0.16);
+    rr(cx - sz / 2, cy - sz / 2, sz, sz, rad * 1.3); ctx.stroke(); ctx.globalAlpha = 1;
+  }
+  for (const i of pops) {                              // popping squares: enlarged, mask colour, white edge
+    const r = (i / COLS) | 0, c = i % COLS, cx = box.x + (c + 0.5) * box.s, cy = box.y + (r + 0.5) * box.s;
+    const sz = (box.s - g) * (1 + 0.9 * popOf(i, t));
+    ctx.fillStyle = colourOf(i); ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+    rr(cx - sz / 2, cy - sz / 2, sz, sz, rad * 1.4); ctx.fill(); ctx.stroke();
+  }
+}
+
+function drawRipples(box, tt) {
+  stage.masks.forEach(([k], idx) => {
+    if (!enabled.has(k)) return;
+    const u = (tt - TM.flash[idx]) / 0.9; if (u <= 0 || u >= 1) return;
+    for (const i of stage.lists[idx].cells) {
+      const r = (i / COLS) | 0, c = i % COLS, cx = box.x + (c + 0.5) * box.s, cy = box.y + (r + 0.5) * box.s;
+      ctx.globalAlpha = 0.7 * (1 - u); ctx.strokeStyle = SKILLS[k].color; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(cx, cy, box.s * (0.6 + 3.2 * ease(u)), 0, 2 * Math.PI); ctx.stroke();
+    }
+  });
+  ctx.globalAlpha = 1;
+}
+
+function lamAt(tt) { return lerp(1, lam, seg(tt, TM.blend[0], TM.blend[1])); }
+
+function draw() {
+  if (!W) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  const L = layouts(), tt = t, al = seg(tt, TM.align[0], TM.align[1]);
+  const boxS = lerpBox(L.left, L.mid, al), boxT = lerpBox(L.right, L.mid, al);
+  const side = 1 - seg(tt, TM.align[0], TM.align[0] + 0.4);
+
+  // labels of the two inputs
+  label('Starting point: ' + stage.start, L.left.x + L.s1 * COLS / 2, L.left.y - 10, side, { bold: true });
+  label('After training: ' + stage.trained, L.right.x + L.s1 * COLS / 2, L.right.y - 10, side, { bold: true });
+
+  // starting point (stays visible underneath while the trained grid slides over it)
+  if (al < 1) drawGrid(boxS, i => lab2css(labStart[i]), i => cellAppear(i, tt));   // hidden once covered
+  // trained grid: slides on top, then blends
+  const lamNow = lamAt(tt);
+  const blendOn = tt >= TM.blend[0];
+  const ringA = k => { const idx = stage.masks.findIndex(m => m[0] === k); return seg(tt, TM.flash[idx] + 0.5, TM.flash[idx] + 0.8); };
+  if (al > 0 && al < 1) { ctx.shadowColor = 'rgba(27,36,48,0.18)'; ctx.shadowBlur = 10 * Math.sin(Math.PI * al); }
+  drawGrid(boxT, i => lab2css(blendOn ? mergedLab(i, tt, lamNow) : labTrained[i]),
+           i => cellAppear(i, tt - 0.25), al >= 1 ? ringA : null);
+  ctx.shadowBlur = 0;
+  if (al >= 1) drawRipples(boxT, tt);
+
+  const mx = L.mid.x + L.s2 * COLS / 2;
+  const midLabelA = seg(tt, TM.align[1] - 0.2, TM.align[1] + 0.2) * (1 - seg(tt, TM.out[0], TM.out[1]));
+  label(stage.trained + ' laid over ' + stage.start, mx, L.mid.y - 10, midLabelA, { bold: true });
+  label('Result: ' + stage.out, mx, L.mid.y - 10, seg(tt, TM.out[0], TM.out[1]), { bold: true });
+  // λ read-out under the merged grid
+  const lamA = seg(tt, TM.blend[0] - 0.2, TM.blend[0] + 0.2);
+  label('λ = ' + lamNow.toFixed(2) + '  ·  each unmasked square keeps ' + Math.round(lamNow * 100) + '% of its change',
+        mx, L.mid.y + L.s2 * ROWS + 22, lamA, { color: '#5b6573', size: 12 });
+}
+
+// ---------- captions, equation highlight, chips ----------
+const capEl = document.getElementById('caption'), eqEl = document.getElementById('eq');
+const pct = x => (x * 100).toFixed(1).replace(/\.0$/, '') + '%';
+function captionFor(tt) {
+  const total = stage.masks.filter(m => enabled.has(m[0])).reduce((a, m) => a + m[1], 0);
+  if (tt < TM.align[0]) return ['Blue squares: weights of the starting point. Yellow: the same weights after training.', ['start', 'delta']];
+  if (tt < TM.blend[0]) return ['Line the two models up weight by weight. The difference between them is the update.', ['delta']];
+  if (tt < TM.flash[0]) return [lam < 1
+    ? 'Scale the update by λ = ' + lam.toFixed(2) + ': every square moves ' + Math.round(lam * 100) + '% of the way from blue to yellow, which turns it green.'
+    : 'λ = ' + lam.toFixed(2) + (lam === 1 ? ': the merge keeps all of the change.' : ': every square moves ' + Math.round(lam * 100) + '% of the way.'), ['lam']];
+  if (tt < TM.reset[0]) return ['Each skill’s Fisher marks the parts of the update that would hurt that skill most: ' + pct(total) + ' of the update in total.', ['mask']];
+  if (tt < TM.out[0]) return ['The masked squares go back to the starting point (blue, dark outline). Everything else keeps the scaled update.', ['mask', 'start']];
+  return ['Result: the ' + stage.out + '. ' + (stage.id === 'cpt' ? 'It is the starting point for SFT.' : ''), ['out']];
+}
+function updateText() {
+  const [txt, hi] = captionFor(t);
+  if (capEl.textContent !== txt) capEl.textContent = txt;
+  eqEl.querySelectorAll('.t').forEach(e => e.classList.toggle('on', hi.includes(e.dataset.k)));
+  document.querySelectorAll('.chip').forEach(ch => {
+    const idx = stage.masks.findIndex(m => m[0] === ch.dataset.k);
+    ch.classList.toggle('flash', t >= TM.flash[idx] && t < TM.flash[idx] + 0.9);
+  });
+  scrub.value = t;
+}
+
+// ---------- controls ----------
+const tabs = document.getElementById('tabs'), chips = document.getElementById('chips');
+const scrub = document.getElementById('scrub'), playBtn = document.getElementById('play');
+const lamIn = document.getElementById('lam'), lamOut = document.getElementById('lamOut');
+STAGES.forEach(s => {
+  const b = document.createElement('button'); b.textContent = s.tab; b.setAttribute('role', 'tab');
+  b.onclick = () => setStage(s, true); s.btn = b; tabs.appendChild(b);
+});
+function buildChips() {
+  chips.innerHTML = '';
+  stage.masks.forEach(([k, rho]) => {
+    const b = document.createElement('button'); b.className = 'chip'; b.dataset.k = k;
+    b.style.setProperty('--c', SKILLS[k].color);
+    b.setAttribute('aria-pressed', enabled.has(k)); b.title = 'Fisher mask: ' + k + ' (click to switch off)';
+    const n = Math.round(rho * N);
+    b.innerHTML = '<span class="dot" style="background:' + SKILLS[k].color + '"></span>' + SKILLS[k].name +
+      ' <span class="n">' + pct(rho) + ' · ' + n + (n === 1 ? ' square' : ' squares') + '</span>';
+    b.onmouseenter = b.onfocus = () => { hl = k; draw(); };
+    b.onmouseleave = b.onblur = () => { hl = null; draw(); };
+    b.onclick = () => { enabled.has(k) ? enabled.delete(k) : enabled.add(k); b.setAttribute('aria-pressed', enabled.has(k)); refresh(); };
+    chips.appendChild(b);
+  });
+}
+function setStage(s, play) {
+  stage = s; lam = s.lam; enabled = new Set(s.masks.map(m => m[0])); TM = times(s);
+  STAGES.forEach(x => x.btn.setAttribute('aria-selected', x === s));
+  document.getElementById('outName').textContent = s.out.replace(' merge', '').replace('CPO pass ', 'CPO') + ' merge';
+  document.getElementById('note').textContent = s.note + NOTE_ALL;
+  lamIn.value = lam; lamOut.textContent = lam.toFixed(2);
+  scrub.max = TM.end; buildChips();
+  t = reduce ? TM.end : 0; setPlaying(play && !reduce); refresh();
+}
+function setPlaying(p) { playing = p; playBtn.textContent = p ? '❚❚' : '▶'; playBtn.setAttribute('aria-label', p ? 'Pause' : 'Play'); last = null; if (p) requestAnimationFrame(tick); }
+playBtn.onclick = () => { if (!playing && t >= TM.end) t = 0; setPlaying(!playing); };
+scrub.oninput = () => { t = +scrub.value; setPlaying(false); refresh(); };
+lamIn.oninput = () => { lam = +lamIn.value; lamOut.textContent = lam.toFixed(2); TM = times({ ...stage, lam }); scrub.max = TM.end;
+  if (t < TM.blend[1]) t = TM.end; refresh(); };
+document.getElementById('reset').onclick = () => setStage(stage, false) || (t = TM.end, refresh());
+function refresh() { draw(); updateText(); }
+function tick(now) {
+  if (!playing) return;
+  if (last !== null) t = Math.min(TM.end, t + SPEED * (now - last) / 1000);
+  last = now; refresh();
+  if (t >= TM.end) { setPlaying(false); return; }
+  requestAnimationFrame(tick);
+}
+
+// hover read-out on the merged grid
+const tip = document.getElementById('tip');
+cv.addEventListener('mousemove', e => {
+  const L = layouts(), rect = cv.getBoundingClientRect();
+  if (t < TM.align[1]) { tip.style.opacity = 0; return; }
+  const c = Math.floor((e.clientX - rect.left - L.mid.x) / L.mid.s), r = Math.floor((e.clientY - rect.top - L.mid.y) / L.mid.s);
+  if (c < 0 || r < 0 || c >= COLS || r >= ROWS) { tip.style.opacity = 0; return; }
+  const i = r * COLS + c, k = stage.owner[i];
+  const masked = k && enabled.has(k) && t >= TM.reset[1];
+  tip.textContent = masked ? 'Reset to ' + stage.start + ' by the ' + SKILLS[k].name.toLowerCase() + ' mask'
+                           : 'Keeps ' + Math.round(lamAt(t) * 100) + '% of its change' + (k && enabled.has(k) ? ' (masked by ' + SKILLS[k].name.toLowerCase() + ')' : '');
+  tip.style.left = (e.clientX + 12) + 'px'; tip.style.top = (e.clientY + 12) + 'px'; tip.style.opacity = 1;
+});
+cv.addEventListener('mouseleave', () => tip.style.opacity = 0);
+
+// start when scrolled into view (the blog lazy-loads the iframe)
+window.addEventListener('resize', resize);
+const t0 = params.has('t') ? +params.get('t') : null;
+setStage(stage, false);
+if (t0 !== null) { t = t0; }
+resize(); refresh();
+if (t0 === null && !reduce) {
+  const io = new IntersectionObserver(es => { if (es[0].isIntersecting) { setPlaying(true); io.disconnect(); } }, { threshold: 0.4 });
+  io.observe(cv);
+}
+})();
+</script>
+</body>
+</html>
